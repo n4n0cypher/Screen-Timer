@@ -1,28 +1,43 @@
+use std::env;
 use std::error::Error;
-use std::process::Command;
+use std::io::{BufRead, BufReader};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+
+use serde_json::StreamDeserializer;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let output = Command::new("hyprctl").args(["-j", "activewindow"]).output()?;
+    let runtime_dir = env::var("XDG_RUNTIME_DIR")?;
+    let instance = env::var("HYPRLAND_INSTANCE_SIGNATURE")?;
 
-    if !output.status.success() {
-        let error_message = String::from_utf8_lossy(&output.stderr);
-        eprintln!("hyprctl hata verdi: {error_message}");
-        return Ok(());
+    let socket = PathBuf::from(runtime_dir)
+        .join("hypr")
+        .join(instance)
+        .join(".socket2.sock");
+
+    println!("Hyprland olay soketine bağlanılıyor : {}", socket.display());
+
+    let stream = UnixStream::connect(&socket)?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+
+    println!("Odak değişiklikleri dinleniyor, Durdumak için CTRL + C");
+
+    loop {
+        line.clear();
+        let bytesr = reader.read_line(&mut line)?;
+
+        if bytesr == 0 {
+            println!("Olay akışı kapandı");
+            break;
+        }
+
+        let event = line.trim_end();
+
+        if let Some(data) = event.strip_prefix("activewindow>>") {
+            println!("Odak değişti; Hyprland verisi {data}");
+        }
     }
-
-    let window: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-
-    let Some(class) = window.get("class").and_then(serde_json::Value::as_str) else {
-        println!("Hyprland şu anda aktif pencere bilgisi vermedi.");
-        return Ok(())
-    };
-
-    let title = window.get("title").and_then(serde_json::Value::as_str).unwrap_or("(Başlık yok)");
-    let pid = window.get("pid").and_then(serde_json::Value::as_i64).unwrap_or(0);
-
-    println!("Uygulama sınıfı : {class}");
-    println!("Pencere başlığı : {title}");
-    println!("Süreç kimliği   : {pid}"  );
 
     Ok(())
 }
