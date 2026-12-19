@@ -1,9 +1,15 @@
+use core::error;
 use std::collections::HashMap;
 use std::env;
 use std::error::Error;
-use std::io::{BufRead, BufReader, };
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 fn parse_window_class(data : &str) -> Option<&str> {
@@ -41,57 +47,112 @@ fn finish_active(
     }
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let runtime_dir = env::var("XDG_RUNTIME_DIR")?;
-    let instance = env::var("HYPRLAND_INSTANCE_SIGNATURE")?;
+fn get_startup_window_class() -> Result<Option<String>, Box<dyn Error>> {
+    let output = Command::new("hyprctl")
+        .args(["-j", "activewindow"])
+        .output()?;
 
-    let socket = PathBuf::from(runtime_dir)
+    if !output.status.success() {
+        return Err("hyprctl aktif pencere bilgisini okuyamadı." .into());
+    }
+
+    let window : serde_json::Value = serde_json::from_slice(&output.stdout)?;
+
+    Ok(
+        window.get("class")
+            .and_then(serde_json::Value::as_str)
+            .filter(|class| !class.is_empty())
+            .map(str::to_owned)
+    )
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let runtime   = env::var("XDG_RUNTIME_DIR")?;
+    let instance  = env::var("HYPRLAND_INSTANCE_SIGNATURE")?;
+
+    let socket = PathBuf::from(runtime)
         .join("hypr")
         .join(instance)
         .join(".socket2.sock");
+    
+    let mut class_act = get_startup_window_class()?;
+    let mut since_act = class_act.as_ref().map(|_| Instant::now());
 
-    println!("Hyprland olay soketine bağlanılıyor : {}", socket.display());
-
-    let stream = UnixStream::connect(&socket)?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-
-    let mut active_class : Option<String> = None;
-    let mut active_since : Option<Instant> = None;
+    if let Some(class) = &class_act {
+        println!("Başlangıçta odakta : {class}");
+    } else {
+        println!("Başlangıçta odaklı pencere bulunamadı");
+    }
 
     let mut totals : HashMap<String, Duration> = HashMap::new();
 
-    println!("Süre ölçümü başladı, durdurmak için Ctrl + C");
+    let stream = UnixStream::connect(&socket)?;
 
-    loop {
-        line.clear();
+    let (sender, receiver) = mpsc::channel::<String>();
+    
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
 
-        let bytes = reader.read_line(&mut line)?;
-        
-        if bytes == 0 {
-            println!("Olay akışı kapandı");
-            break;
-        }
+        loop {
+            let mut line = String::new();
 
-        let event = line.trim_end();
-
-        if let Some(data) = event.strip_prefix("activewindow>>") {
-            if let Some(class) = parse_window_class(data) {
-                if active_class.as_deref() != Some(class) {
-                    finish_active(&mut active_class, &mut active_since, &mut totals);
-                
-                    active_class = Some(class.to_owned());
-                    active_since = Some(Instant::now());
-
-                    println!("Şimdi odakta : {class}")
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if sender.send(line).is_err() {
+                        break;
+                    }
                 }
-            } else if active_class.is_some() {
-                finish_active(&mut active_class, &mut active_since, &mut totals);
-            
-                println!("Odaklı uygulama yok");
+                
+                Err(error) => {
+                    eprintln!("Hyprland olay soketi okunamadı : {error}");
+                    break;
+                }
+            }
+        }
+    });
+
+    let running = Arc::new(AtomicBool::new(true));
+    let running_for_handler = Arc::clone(&running);
+    
+    ctrlc::set_handler(move || { running_for_handler.store(false, Ordering::SeqCst); })?;
+
+    println!("Süre ölçümü başladı. Durdurmak için CTRL + C");
+
+    while running.load(Ordering::SeqCst) {
+        match receiver.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                let event = line.trim_end();
+
+                if let Some(data) = event.strip_prefix("activewindow>>") {
+                    if let Some(class) = parse_window_class(data) {
+                        if class_act.as_deref() != Some(class) {
+                            finish_active(&mut class_act, &mut since_act, &mut totals);
+                        
+                            class_act = Some(class.to_owned());
+                            since_act = Some(Instant::now());
+
+                            println!("Şİmdi odakta : {class}");
+                        }
+
+                        else if class_act.is_some() {
+                            finish_active(&mut class_act, &mut since_act, &mut totals);
+                                
+                            println!("Odaklı uygulama yok");
+                        }
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                println!("Hyprland olay akışı kapandı.");
+                break;
             }
         }
     }
+    
+    println!("Program kapatılıyor; Son oturumun tamamlanması bekleniyor");
+    finish_active(&mut class_act, &mut since_act, &mut totals);
 
     Ok(())
 }
