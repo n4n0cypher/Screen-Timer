@@ -7,23 +7,21 @@ use std::{
     path::PathBuf,
     process::Command,
     sync::{
-        Arc, mpsc,
+        Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use chrono::{Local, TimeZone};
 use rusqlite::{Connection, params};
 
 fn parse_window_class(data: &str) -> Option<&str> {
     let (class, _title) = data.split_once(',')?;
 
-    if class.is_empty() {
-        None
-    } else {
-        Some(class)
-    }
+    if class.is_empty() { None } else { Some(class) }
 }
 
 fn format_duration_ms(duration_ms: i64) -> String {
@@ -90,12 +88,14 @@ fn print_saved(connection: &Connection) -> rusqlite::Result<()> {
         Ok((class, tms))
     })?;
 
-    println!("Kaydedilmiş veri tabanı kayıtları:");
-
+    println!("|--------------- VERİ TABANI ---------------");
+    println!("| [+] Kaydedilmiş veri tabanı kayıtları:");
     for row in rows {
         let (class, tms) = row?;
-        println!("  {class}: {}", format_duration_ms(tms));
+
+        println!("|  + {class}: {}", format_duration_ms(tms));
     }
+    println!("|--------------------------------------------");
 
     Ok(())
 }
@@ -133,7 +133,7 @@ fn finish_active(
     )?;
 
     println!(
-        "{class} oturumu: {} | kaydedilen toplam: {}",
+        "|------------------ BİLGİ ------------------ \n| [C] {class} oturumu: {} \n| [S] Kaydedilen toplam: {} \n|--------------------------------------------",
         format_duration_ms(durms),
         format_duration_ms(totms)
     );
@@ -141,6 +141,68 @@ fn finish_active(
     class_act.take();
     since_act.take();
     start_mls.take();
+
+    Ok(())
+}
+
+fn local_midnight(date: chrono::NaiveDate) -> Result<i64, Box<dyn Error>> {
+    let midnight = date
+        .and_hms_opt(0, 0, 0)
+        .ok_or("Yerel gece yarısı oluşturulamadı")?;
+
+    let local_midnight = Local
+        .from_local_datetime(&midnight)
+        .earliest()
+        .ok_or("Yerel saat dilimind gece yarısı çözümlenemedi")?;
+
+    Ok(local_midnight.timestamp_millis())
+}
+
+fn today_bounds() -> Result<(i64, i64), Box<dyn Error>> {
+    let today = Local::now().date_naive();
+    let tommorrow = today.succ_opt().ok_or("Sonraki gün hesaplanamadı")?;
+
+    Ok((local_midnight(today)?, local_midnight(tommorrow)?))
+}
+
+fn print_today(connection: &Connection) -> Result<(), Box<dyn Error>> {
+    let (today_stms, tomorrow_stms) = today_bounds()?;
+
+    let mut statement = connection.prepare(
+        "
+        SELECT app_class,
+            SUM(
+                MIN(started_at_unix_ms + duration_ms, ?2)
+                - MAX(started_at_unix_ms, ?1)
+            )
+        FROM focus_sessions
+        WHERE started_at_unix_ms < ?2
+            AND started_at_unix_ms + duration_ms > ?1
+        GROUP BY app_class
+        ORDER BY app_class 
+        ",
+    )?;
+
+    let rows = statement.query_map(params![today_stms, tomorrow_stms], |row| {
+        let class: String = row.get(0)?;
+        let dms: i64 = row.get(1)?;
+        Ok((class, dms))
+    })?;
+
+    let mut t_today_ms = 0;
+    println!("|-----------   GÜNLÜK KULLANIM   -----------");
+    println!("| [+] Bu günkü kullanım süreleri:");
+
+    // ? Anan atamasını sinirlenip koydum değiştireni sikerim...
+    for anan in rows {
+        let (class, dms) = anan?;
+        t_today_ms += dms;
+
+        println!("|  + {class} : {}", format_duration_ms(dms));
+    }
+
+    println!("|  - Toplam : {}", format_duration_ms(t_today_ms));
+    println!("|--------------------------------------------");
 
     Ok(())
 }
@@ -170,6 +232,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("Yerel veri tabanı: {}", database.display());
     print_saved(&connection)?;
+    print_today(&connection)?;
 
     let runtime = env::var("XDG_RUNTIME_DIR")?;
     let instance = env::var("HYPRLAND_INSTANCE_SIGNATURE")?;
@@ -188,9 +251,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
 
     if let Some(class) = &class_act {
-        println!("Başlangıç odağı: {class}");
+        println!("|---------------  BAŞLANGIÇ  ---------------");
+        println!("| [+] Başlangıç odağı: {class}");
     } else {
-        println!("Başlangıç odağı: NULL");
+        println!("|---------------  BAŞLANGIÇ  ----------------");
+        println!("| [-] Başlangıç odağı: NULL");    
     }
 
     let stream = UnixStream::connect(&socket)?;
@@ -224,7 +289,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         running_fh.store(false, Ordering::SeqCst);
     })?;
 
-    println!("Süre ölçümü başladı, durdurmak için Ctrl+C.");
+    println!("| Süre ölçümü başladı, durdurmak için Ctrl+C.");
+    println!("|--------------------------------------------");
 
     while running.load(Ordering::SeqCst) {
         match receiver.recv_timeout(Duration::from_millis(200)) {
@@ -245,16 +311,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                             since_act = Some(Instant::now());
                             start_mls = Some(unix_time_ms()?);
 
-                            println!("Şimdi odakta: {class}");
-                            println!("-------------------------------")
+                            
+                            println!("|-----------------  ODAK  ------------------");
+                            println!("| [+] Şimdi odakta: {class}");
+                            println!("|--------------------------------------------");
                         }
                     } else if class_act.is_some() {
-                        finish_active(
-                            &mut class_act,
-                            &mut since_act,
-                            &mut start_mls,
-                            &connection,
-                        )?;
+                        finish_active(&mut class_act, &mut since_act, &mut start_mls, &connection)?;
 
                         println!("Odaklı uygulama yok.");
                     }
@@ -268,14 +331,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    println!("Program kapatılıyor; son oturum kaydediliyor.");
+    println!("|--------------------------------------------");
+    println!("| [X] Program kapatılıyor...");
+    println!("|--------------------------------------------");
+    print_saved(&connection)?;
+    print_today(&connection)?;
 
-    finish_active(
-        &mut class_act,
-        &mut since_act,
-        &mut start_mls,
-        &connection,
-    )?;
+    finish_active(&mut class_act, &mut since_act, &mut start_mls, &connection)?;
 
     Ok(())
 }
